@@ -396,10 +396,22 @@ static std::shared_ptr<paimon::Predicate> TryConvertBetween(const BoundFunctionE
 	return result.ok() ? std::move(result.value()) : nullptr;
 }
 
-// Forward declaration for mutual recursion with TryConvertOperator.
-static std::shared_ptr<paimon::Predicate> TryConvertExpression(const Expression &expr, const LogicalGet &get);
+struct ConvertedPredicate {
+	std::shared_ptr<paimon::Predicate> predicate;
+	// True when predicate is semantically equivalent to the source expression;
+	// false when unconvertible conditions were dropped (sound as a superset
+	// filter, but unsafe to negate under NOT).
+	bool exact = true;
 
-static std::shared_ptr<paimon::Predicate> TryConvertOperator(const BoundOperatorExpression &op, const LogicalGet &get) {
+	explicit operator bool() const {
+		return predicate != nullptr;
+	}
+};
+
+// Forward declaration for mutual recursion with TryConvertOperator.
+static ConvertedPredicate TryConvertExpression(const Expression &expr, const LogicalGet &get);
+
+static ConvertedPredicate TryConvertOperator(const BoundOperatorExpression &op, const LogicalGet &get) {
 	// Validate children count per operator type.
 	switch (op.GetExpressionType()) {
 	case ExpressionType::COMPARE_IN:
@@ -412,22 +424,24 @@ static std::shared_ptr<paimon::Predicate> TryConvertOperator(const BoundOperator
 		D_ASSERT(op.GetChildren().size() == 1);
 		break;
 	default:
-		return nullptr;
+		return {};
 	}
 
 	// NOT wraps an arbitrary sub-expression; handle it before the column-ref gate.
+	// Negating a partial (weakened) predicate would produce a stronger predicate
+	// that can prune matching rows, so require an exact conversion under NOT.
 	if (op.GetExpressionType() == ExpressionType::OPERATOR_NOT) {
-		auto child_pred = TryConvertExpression(*op.GetChildren()[0], get);
-		if (!child_pred) {
-			return nullptr;
+		auto child = TryConvertExpression(*op.GetChildren()[0], get);
+		if (!child || !child.exact) {
+			return {};
 		}
-		auto result = paimon::PredicateBuilder::Not(child_pred);
-		return result.ok() ? std::move(result.value()) : nullptr;
+		auto result = paimon::PredicateBuilder::Not(child.predicate);
+		return result.ok() ? ConvertedPredicate {std::move(result.value()), true} : ConvertedPredicate {};
 	}
 
 	// From here on, the first child must be a column reference.
 	if (op.GetChildren()[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-		return nullptr;
+		return {};
 	}
 
 	// Get column index and name.
@@ -439,89 +453,95 @@ static std::shared_ptr<paimon::Predicate> TryConvertOperator(const BoundOperator
 
 	switch (op.GetExpressionType()) {
 	case ExpressionType::OPERATOR_IS_NULL:
-		return paimon::PredicateBuilder::IsNull(field_index, field_name, paimon_type);
+		return {paimon::PredicateBuilder::IsNull(field_index, field_name, paimon_type), true};
 	case ExpressionType::OPERATOR_IS_NOT_NULL:
-		return paimon::PredicateBuilder::IsNotNull(field_index, field_name, paimon_type);
+		return {paimon::PredicateBuilder::IsNotNull(field_index, field_name, paimon_type), true};
 	case ExpressionType::COMPARE_IN:
 	case ExpressionType::COMPARE_NOT_IN: {
 		// Collect literals from children[1..n].
 		std::vector<paimon::Literal> literals;
+		bool exact = true;
 		for (idx_t i = 1; i < op.GetChildren().size(); i++) {
 			if (op.GetChildren()[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 				// Best effort pushdown.
 				if (op.GetExpressionType() == ExpressionType::COMPARE_NOT_IN) {
+					exact = false;
 					continue;
 				} else {
-					return nullptr;
+					return {};
 				}
 			}
 
 			auto val = op.GetChildren()[i]->Cast<BoundConstantExpression>().GetValue();
 			if (val.IsNull()) {
 				// Paimon scan validation rejects NULL literals; keep the residual filter.
-				return nullptr;
+				return {};
 			}
 			auto literal = PaimonTypeUtils::ConvertLiteral(val, paimon_type);
 			if (!literal) {
 				// Same reason as above: best effort pushdown.
 				if (op.GetExpressionType() == ExpressionType::COMPARE_NOT_IN) {
+					exact = false;
 					continue;
 				} else {
-					return nullptr;
+					return {};
 				}
 			}
 			literals.push_back(std::move(literal.value()));
 		}
 
 		if (literals.empty()) {
-			return nullptr;
+			return {};
 		}
 
 		if (op.GetExpressionType() == ExpressionType::COMPARE_IN) {
-			return paimon::PredicateBuilder::In(field_index, field_name, paimon_type, literals);
+			return {paimon::PredicateBuilder::In(field_index, field_name, paimon_type, literals), true};
 		} else {
-			return paimon::PredicateBuilder::NotIn(field_index, field_name, paimon_type, literals);
+			return {paimon::PredicateBuilder::NotIn(field_index, field_name, paimon_type, literals), exact};
 		}
 	}
 	default:
-		return nullptr;
+		return {};
 	}
 }
 
-static std::shared_ptr<paimon::Predicate> TryConvertConjunction(const BoundConjunctionExpression &conj,
-                                                                const LogicalGet &get) {
+static ConvertedPredicate TryConvertConjunction(const BoundConjunctionExpression &conj, const LogicalGet &get) {
 	std::vector<std::shared_ptr<paimon::Predicate>> predicates;
+	bool exact = true;
 
 	for (auto &child : conj.GetChildren()) {
-		auto pred = TryConvertExpression(*child, get);
-		if (pred) {
-			predicates.push_back(std::move(pred));
+		auto converted = TryConvertExpression(*child, get);
+		if (converted) {
+			exact &= converted.exact;
+			predicates.push_back(std::move(converted.predicate));
 			continue;
 		}
 
-		D_ASSERT(!pred);
+		D_ASSERT(!converted);
 
-		// For AND: skip unconvertible children (they stay in DuckDB's filter).
+		// For AND: skip unconvertible children (they stay in DuckDB's filter,
+		// and the result is no longer exact).
 		// For OR: the entire OR must be convertible, otherwise give up.
 		if (conj.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
-			return nullptr;
+			return {};
 		}
+		exact = false;
 	}
 
 	// No predicate parsed.
 	if (predicates.empty()) {
-		return nullptr;
+		return {};
 	}
 
 	if (conj.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
 		auto result = paimon::PredicateBuilder::And(predicates);
-		return result.ok() ? std::move(result.value()) : nullptr;
+		return result.ok() ? ConvertedPredicate {std::move(result.value()), exact} : ConvertedPredicate {};
 	} else if (conj.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
 		auto result = paimon::PredicateBuilder::Or(predicates);
-		return result.ok() ? std::move(result.value()) : nullptr;
+		return result.ok() ? ConvertedPredicate {std::move(result.value()), exact} : ConvertedPredicate {};
 	}
 
-	return nullptr;
+	return {};
 }
 
 // Supported function types for predicate pushdown.
@@ -619,7 +639,7 @@ static std::shared_ptr<paimon::Predicate> TryConvertFunction(const BoundFunction
 	}
 }
 
-static std::shared_ptr<paimon::Predicate> TryConvertExpression(const Expression &expr, const LogicalGet &get) {
+static ConvertedPredicate TryConvertExpression(const Expression &expr, const LogicalGet &get) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_CONJUNCTION:
 		return TryConvertConjunction(expr.Cast<BoundConjunctionExpression>(), get);
@@ -627,14 +647,14 @@ static std::shared_ptr<paimon::Predicate> TryConvertExpression(const Expression 
 		return TryConvertOperator(expr.Cast<BoundOperatorExpression>(), get);
 	case ExpressionClass::BOUND_FUNCTION:
 		if (BoundComparisonExpression::IsComparison(expr)) {
-			return TryConvertComparison(expr.Cast<BoundFunctionExpression>(), get);
+			return {TryConvertComparison(expr.Cast<BoundFunctionExpression>(), get), true};
 		}
 		if (expr.GetExpressionType() == ExpressionType::COMPARE_BETWEEN) {
-			return TryConvertBetween(expr.Cast<BoundFunctionExpression>(), get);
+			return {TryConvertBetween(expr.Cast<BoundFunctionExpression>(), get), true};
 		}
-		return TryConvertFunction(expr.Cast<BoundFunctionExpression>(), get);
+		return {TryConvertFunction(expr.Cast<BoundFunctionExpression>(), get), true};
 	default:
-		return nullptr;
+		return {};
 	}
 }
 
@@ -747,9 +767,9 @@ static void PaimonPushdownFilter(ClientContext &context, LogicalGet &get, Functi
 	std::vector<std::shared_ptr<paimon::Predicate>> predicates;
 
 	for (idx_t i = 0; i < filters.size(); i++) {
-		auto pred = TryConvertExpression(*filters[i], get);
-		if (pred) {
-			predicates.push_back(std::move(pred));
+		auto converted = TryConvertExpression(*filters[i], get);
+		if (converted) {
+			predicates.push_back(std::move(converted.predicate));
 		}
 
 		// We do not remove the filter from DuckDB's filter list here.
