@@ -43,8 +43,8 @@ public:
 	static paimon::FieldType ConvertFieldType(const LogicalType &type);
 
 	/// Convert a DuckDB Value to a paimon Literal for the given paimon field type.
-	/// Returns std::nullopt if the type is not supported for literal conversion.
-	/// Throws IOException if the value is NULL.
+	/// Returns std::nullopt if the value is NULL or the type is not supported
+	/// for literal conversion.
 	static std::optional<paimon::Literal> ConvertLiteral(const Value &value, paimon::FieldType field_type);
 };
 
