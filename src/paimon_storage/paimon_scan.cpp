@@ -101,109 +101,6 @@ public:
 	}
 };
 
-static std::shared_ptr<paimon::Predicate> TryConvertComparison(const BoundComparisonExpression &comp,
-                                                               const LogicalGet &get) {
-	// early exit: only handle comparison types supported by paimon-cpp
-	switch (comp.type) {
-	case ExpressionType::COMPARE_EQUAL:
-	case ExpressionType::COMPARE_NOTEQUAL:
-	case ExpressionType::COMPARE_LESSTHAN:
-	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-	case ExpressionType::COMPARE_GREATERTHAN:
-	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-		break;
-	default:
-		return nullptr;
-	}
-
-	// normalize to col OP constant
-	Expression *col_expr = nullptr;
-	Expression *const_expr = nullptr;
-	ExpressionType comparison_type = comp.type;
-
-	if (comp.left->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
-	    comp.right->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-		col_expr = comp.left.get();
-		const_expr = comp.right.get();
-	} else if (comp.left->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-	           comp.right->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-		col_expr = comp.right.get();
-		const_expr = comp.left.get();
-		comparison_type = FlipComparisonExpression(comp.type);
-	} else {
-		return nullptr;
-	}
-
-	auto filter_binding_idx = col_expr->Cast<BoundColumnRefExpression>().binding.column_index;
-	auto col_idx = get.GetColumnIds()[filter_binding_idx];
-
-	auto val = const_expr->Cast<BoundConstantExpression>().value;
-	auto paimon_type = PaimonTypeUtils::ConvertFieldType(get.GetColumnType(col_idx));
-	auto literal = PaimonTypeUtils::ConvertLiteral(val, paimon_type);
-	if (!literal) {
-		return nullptr;
-	}
-
-	auto field_index = col_idx.GetPrimaryIndex();
-	auto &field_name = get.GetColumnName(col_idx);
-
-	switch (comparison_type) {
-	case ExpressionType::COMPARE_EQUAL:
-		return paimon::PredicateBuilder::Equal(field_index, field_name, paimon_type, literal.value());
-	case ExpressionType::COMPARE_NOTEQUAL:
-		return paimon::PredicateBuilder::NotEqual(field_index, field_name, paimon_type, literal.value());
-	case ExpressionType::COMPARE_LESSTHAN:
-		return paimon::PredicateBuilder::LessThan(field_index, field_name, paimon_type, literal.value());
-	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-		return paimon::PredicateBuilder::LessOrEqual(field_index, field_name, paimon_type, literal.value());
-	case ExpressionType::COMPARE_GREATERTHAN:
-		return paimon::PredicateBuilder::GreaterThan(field_index, field_name, paimon_type, literal.value());
-	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-		return paimon::PredicateBuilder::GreaterOrEqual(field_index, field_name, paimon_type, literal.value());
-	default:
-		return nullptr;
-	}
-}
-
-static std::shared_ptr<paimon::Predicate> TryConvertBetween(const BoundBetweenExpression &between,
-                                                            const LogicalGet &get) {
-	if (between.input->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
-	    between.lower->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
-	    between.upper->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-		return nullptr;
-	}
-
-	auto filter_binding_idx = between.input->Cast<BoundColumnRefExpression>().binding.column_index;
-	auto col_idx = get.GetColumnIds()[filter_binding_idx];
-	auto paimon_type = PaimonTypeUtils::ConvertFieldType(get.GetColumnType(col_idx));
-
-	auto lower_literal =
-	    PaimonTypeUtils::ConvertLiteral(between.lower->Cast<BoundConstantExpression>().value, paimon_type);
-	auto upper_literal =
-	    PaimonTypeUtils::ConvertLiteral(between.upper->Cast<BoundConstantExpression>().value, paimon_type);
-	if (!lower_literal || !upper_literal) {
-		return nullptr;
-	}
-
-	auto field_index = col_idx.GetPrimaryIndex();
-	auto &field_name = get.GetColumnName(col_idx);
-
-	// Decompose into two comparison predicates combined with AND.  paimon-cpp's
-	// Between() is itself just GreaterOrEqual + LessOrEqual + And, so there is no
-	// benefit in special-casing inclusive bounds — this unified path handles every
-	// combination (inclusive, exclusive, or mixed) produced by the optimizer.
-	auto lower_pred =
-	    between.lower_inclusive
-	        ? paimon::PredicateBuilder::GreaterOrEqual(field_index, field_name, paimon_type, lower_literal.value())
-	        : paimon::PredicateBuilder::GreaterThan(field_index, field_name, paimon_type, lower_literal.value());
-	auto upper_pred =
-	    between.upper_inclusive
-	        ? paimon::PredicateBuilder::LessOrEqual(field_index, field_name, paimon_type, upper_literal.value())
-	        : paimon::PredicateBuilder::LessThan(field_index, field_name, paimon_type, upper_literal.value());
-	auto result = paimon::PredicateBuilder::And({lower_pred, upper_pred});
-	return result.ok() ? std::move(result.value()) : nullptr;
-}
-
 struct ConvertedPredicate {
 	std::shared_ptr<paimon::Predicate> predicate;
 	// True when predicate is semantically equivalent to the source expression;
@@ -216,253 +113,357 @@ struct ConvertedPredicate {
 	}
 };
 
-// Forward declaration for mutual recursion with TryConvertOperator.
-static ConvertedPredicate TryConvertExpression(const Expression &expr, const LogicalGet &get);
+struct PaimonPredicateConverter {
+	const LogicalGet &get;
 
-static ConvertedPredicate TryConvertOperator(const BoundOperatorExpression &op, const LogicalGet &get) {
-	// Validate children count per operator type.
-	switch (op.type) {
-	case ExpressionType::COMPARE_IN:
-	case ExpressionType::COMPARE_NOT_IN:
-		D_ASSERT(op.children.size() >= 2);
-		break;
-	case ExpressionType::OPERATOR_IS_NULL:
-	case ExpressionType::OPERATOR_IS_NOT_NULL:
-	case ExpressionType::OPERATOR_NOT:
-		D_ASSERT(op.children.size() == 1);
-		break;
-	default:
-		return {};
-	}
-
-	// NOT wraps an arbitrary sub-expression; handle it before the column-ref gate.
-	// Negating a partial (weakened) predicate would produce a stronger predicate
-	// that can prune matching rows, so require an exact conversion under NOT.
-	if (op.type == ExpressionType::OPERATOR_NOT) {
-		auto child = TryConvertExpression(*op.children[0], get);
-		if (!child || !child.exact) {
+	ConvertedPredicate Convert(const Expression &expr) const {
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::BOUND_COMPARISON:
+			return {ConvertComparison(expr.Cast<BoundComparisonExpression>()), true};
+		case ExpressionClass::BOUND_CONJUNCTION:
+			return ConvertConjunction(expr.Cast<BoundConjunctionExpression>());
+		case ExpressionClass::BOUND_BETWEEN:
+			return {ConvertBetween(expr.Cast<BoundBetweenExpression>()), true};
+		case ExpressionClass::BOUND_OPERATOR:
+			return ConvertOperator(expr.Cast<BoundOperatorExpression>());
+		case ExpressionClass::BOUND_FUNCTION:
+			return {ConvertFunction(expr.Cast<BoundFunctionExpression>()), true};
+		default:
 			return {};
 		}
-		auto result = paimon::PredicateBuilder::Not(child.predicate);
-		return result.ok() ? ConvertedPredicate {std::move(result.value()), true} : ConvertedPredicate {};
 	}
 
-	// From here on, the first child must be a column reference.
-	if (op.children[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-		return {};
+private:
+	std::shared_ptr<paimon::Predicate> ConvertComparison(const BoundComparisonExpression &comp) const {
+		// early exit: only handle comparison types supported by paimon-cpp
+		switch (comp.type) {
+		case ExpressionType::COMPARE_EQUAL:
+		case ExpressionType::COMPARE_NOTEQUAL:
+		case ExpressionType::COMPARE_LESSTHAN:
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		case ExpressionType::COMPARE_GREATERTHAN:
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+			break;
+		default:
+			return nullptr;
+		}
+
+		// normalize to col OP constant
+		Expression *col_expr = nullptr;
+		Expression *const_expr = nullptr;
+		ExpressionType comparison_type = comp.type;
+
+		if (comp.left->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+		    comp.right->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			col_expr = comp.left.get();
+			const_expr = comp.right.get();
+		} else if (comp.left->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+		           comp.right->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			col_expr = comp.right.get();
+			const_expr = comp.left.get();
+			comparison_type = FlipComparisonExpression(comp.type);
+		} else {
+			return nullptr;
+		}
+
+		auto filter_binding_idx = col_expr->Cast<BoundColumnRefExpression>().binding.column_index;
+		auto col_idx = get.GetColumnIds()[filter_binding_idx];
+
+		auto val = const_expr->Cast<BoundConstantExpression>().value;
+		auto paimon_type = PaimonTypeUtils::ConvertFieldType(get.GetColumnType(col_idx));
+		auto literal = PaimonTypeUtils::ConvertLiteral(val, paimon_type);
+		if (!literal) {
+			return nullptr;
+		}
+
+		auto field_index = col_idx.GetPrimaryIndex();
+		auto &field_name = get.GetColumnName(col_idx);
+
+		switch (comparison_type) {
+		case ExpressionType::COMPARE_EQUAL:
+			return paimon::PredicateBuilder::Equal(field_index, field_name, paimon_type, literal.value());
+		case ExpressionType::COMPARE_NOTEQUAL:
+			return paimon::PredicateBuilder::NotEqual(field_index, field_name, paimon_type, literal.value());
+		case ExpressionType::COMPARE_LESSTHAN:
+			return paimon::PredicateBuilder::LessThan(field_index, field_name, paimon_type, literal.value());
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+			return paimon::PredicateBuilder::LessOrEqual(field_index, field_name, paimon_type, literal.value());
+		case ExpressionType::COMPARE_GREATERTHAN:
+			return paimon::PredicateBuilder::GreaterThan(field_index, field_name, paimon_type, literal.value());
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+			return paimon::PredicateBuilder::GreaterOrEqual(field_index, field_name, paimon_type, literal.value());
+		default:
+			return nullptr;
+		}
 	}
 
-	// Get column index and name.
-	auto filter_binding_idx = op.children[0]->Cast<BoundColumnRefExpression>().binding.column_index;
-	auto col_idx = get.GetColumnIds()[filter_binding_idx];
-	auto paimon_type = PaimonTypeUtils::ConvertFieldType(get.GetColumnType(col_idx));
-	auto field_index = col_idx.GetPrimaryIndex();
-	auto &field_name = get.GetColumnName(col_idx);
+	std::shared_ptr<paimon::Predicate> ConvertBetween(const BoundBetweenExpression &between) const {
+		if (between.input->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+		    between.lower->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+		    between.upper->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+			return nullptr;
+		}
 
-	switch (op.type) {
-	case ExpressionType::OPERATOR_IS_NULL:
-		return {paimon::PredicateBuilder::IsNull(field_index, field_name, paimon_type), true};
-	case ExpressionType::OPERATOR_IS_NOT_NULL:
-		return {paimon::PredicateBuilder::IsNotNull(field_index, field_name, paimon_type), true};
-	case ExpressionType::COMPARE_IN:
-	case ExpressionType::COMPARE_NOT_IN: {
-		// Collect literals from children[1..n].
-		std::vector<paimon::Literal> literals;
-		bool exact = true;
-		for (idx_t i = 1; i < op.children.size(); i++) {
-			if (op.children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-				// Best effort pushdown.
-				if (op.type == ExpressionType::COMPARE_NOT_IN) {
-					exact = false;
-					continue;
-				} else {
-					return {};
-				}
-			}
+		auto filter_binding_idx = between.input->Cast<BoundColumnRefExpression>().binding.column_index;
+		auto col_idx = get.GetColumnIds()[filter_binding_idx];
+		auto paimon_type = PaimonTypeUtils::ConvertFieldType(get.GetColumnType(col_idx));
 
-			auto val = op.children[i]->Cast<BoundConstantExpression>().value;
-			if (val.IsNull()) {
-				// Paimon scan validation rejects NULL literals; keep the residual filter.
+		auto lower_literal =
+		    PaimonTypeUtils::ConvertLiteral(between.lower->Cast<BoundConstantExpression>().value, paimon_type);
+		auto upper_literal =
+		    PaimonTypeUtils::ConvertLiteral(between.upper->Cast<BoundConstantExpression>().value, paimon_type);
+		if (!lower_literal || !upper_literal) {
+			return nullptr;
+		}
+
+		auto field_index = col_idx.GetPrimaryIndex();
+		auto &field_name = get.GetColumnName(col_idx);
+
+		// Decompose into two comparison predicates combined with AND.  paimon-cpp's
+		// Between() is itself just GreaterOrEqual + LessOrEqual + And, so there is no
+		// benefit in special-casing inclusive bounds — this unified path handles every
+		// combination (inclusive, exclusive, or mixed) produced by the optimizer.
+		auto lower_pred =
+		    between.lower_inclusive
+		        ? paimon::PredicateBuilder::GreaterOrEqual(field_index, field_name, paimon_type, lower_literal.value())
+		        : paimon::PredicateBuilder::GreaterThan(field_index, field_name, paimon_type, lower_literal.value());
+		auto upper_pred =
+		    between.upper_inclusive
+		        ? paimon::PredicateBuilder::LessOrEqual(field_index, field_name, paimon_type, upper_literal.value())
+		        : paimon::PredicateBuilder::LessThan(field_index, field_name, paimon_type, upper_literal.value());
+		auto result = paimon::PredicateBuilder::And({lower_pred, upper_pred});
+		return result.ok() ? std::move(result.value()) : nullptr;
+	}
+
+	ConvertedPredicate ConvertOperator(const BoundOperatorExpression &op) const {
+		// Validate children count per operator type.
+		switch (op.type) {
+		case ExpressionType::COMPARE_IN:
+		case ExpressionType::COMPARE_NOT_IN:
+			D_ASSERT(op.children.size() >= 2);
+			break;
+		case ExpressionType::OPERATOR_IS_NULL:
+		case ExpressionType::OPERATOR_IS_NOT_NULL:
+		case ExpressionType::OPERATOR_NOT:
+			D_ASSERT(op.children.size() == 1);
+			break;
+		default:
+			return {};
+		}
+
+		// NOT wraps an arbitrary sub-expression; handle it before the column-ref gate.
+		// Negating a partial (weakened) predicate would produce a stronger predicate
+		// that can prune matching rows, so require an exact conversion under NOT.
+		if (op.type == ExpressionType::OPERATOR_NOT) {
+			auto child = Convert(*op.children[0]);
+			if (!child || !child.exact) {
 				return {};
 			}
-			auto literal = PaimonTypeUtils::ConvertLiteral(val, paimon_type);
-			if (!literal) {
-				// Same reason as above: best effort pushdown.
-				if (op.type == ExpressionType::COMPARE_NOT_IN) {
-					exact = false;
-					continue;
-				} else {
+			auto result = paimon::PredicateBuilder::Not(child.predicate);
+			return result.ok() ? ConvertedPredicate {std::move(result.value()), true} : ConvertedPredicate {};
+		}
+
+		// From here on, the first child must be a column reference.
+		if (op.children[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return {};
+		}
+
+		// Get column index and name.
+		auto filter_binding_idx = op.children[0]->Cast<BoundColumnRefExpression>().binding.column_index;
+		auto col_idx = get.GetColumnIds()[filter_binding_idx];
+		auto paimon_type = PaimonTypeUtils::ConvertFieldType(get.GetColumnType(col_idx));
+		auto field_index = col_idx.GetPrimaryIndex();
+		auto &field_name = get.GetColumnName(col_idx);
+
+		switch (op.type) {
+		case ExpressionType::OPERATOR_IS_NULL:
+			return {paimon::PredicateBuilder::IsNull(field_index, field_name, paimon_type), true};
+		case ExpressionType::OPERATOR_IS_NOT_NULL:
+			return {paimon::PredicateBuilder::IsNotNull(field_index, field_name, paimon_type), true};
+		case ExpressionType::COMPARE_IN:
+		case ExpressionType::COMPARE_NOT_IN: {
+			// Collect literals from children[1..n].
+			std::vector<paimon::Literal> literals;
+			bool exact = true;
+			for (idx_t i = 1; i < op.children.size(); i++) {
+				if (op.children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+					// Best effort pushdown.
+					if (op.type == ExpressionType::COMPARE_NOT_IN) {
+						exact = false;
+						continue;
+					} else {
+						return {};
+					}
+				}
+
+				auto val = op.children[i]->Cast<BoundConstantExpression>().value;
+				if (val.IsNull()) {
+					// Paimon scan validation rejects NULL literals; keep the residual filter.
 					return {};
 				}
+				auto literal = PaimonTypeUtils::ConvertLiteral(val, paimon_type);
+				if (!literal) {
+					// Same reason as above: best effort pushdown.
+					if (op.type == ExpressionType::COMPARE_NOT_IN) {
+						exact = false;
+						continue;
+					} else {
+						return {};
+					}
+				}
+				literals.push_back(std::move(literal.value()));
 			}
-			literals.push_back(std::move(literal.value()));
+
+			if (literals.empty()) {
+				return {};
+			}
+
+			if (op.type == ExpressionType::COMPARE_IN) {
+				return {paimon::PredicateBuilder::In(field_index, field_name, paimon_type, literals), true};
+			} else {
+				return {paimon::PredicateBuilder::NotIn(field_index, field_name, paimon_type, literals), exact};
+			}
+		}
+		default:
+			return {};
+		}
+	}
+
+	ConvertedPredicate ConvertConjunction(const BoundConjunctionExpression &conj) const {
+		std::vector<std::shared_ptr<paimon::Predicate>> predicates;
+		bool exact = true;
+
+		for (auto &child : conj.children) {
+			auto converted = Convert(*child);
+			if (converted) {
+				exact &= converted.exact;
+				predicates.push_back(std::move(converted.predicate));
+				continue;
+			}
+
+			D_ASSERT(!converted);
+
+			// For AND: skip unconvertible children (they stay in DuckDB's filter,
+			// and the result is no longer exact).
+			// For OR: the entire OR must be convertible, otherwise give up.
+			if (conj.type == ExpressionType::CONJUNCTION_OR) {
+				return {};
+			}
+			exact = false;
 		}
 
-		if (literals.empty()) {
+		// No predicate parsed.
+		if (predicates.empty()) {
 			return {};
 		}
 
-		if (op.type == ExpressionType::COMPARE_IN) {
-			return {paimon::PredicateBuilder::In(field_index, field_name, paimon_type, literals), true};
-		} else {
-			return {paimon::PredicateBuilder::NotIn(field_index, field_name, paimon_type, literals), exact};
-		}
-	}
-	default:
-		return {};
-	}
-}
-
-static ConvertedPredicate TryConvertConjunction(const BoundConjunctionExpression &conj, const LogicalGet &get) {
-	std::vector<std::shared_ptr<paimon::Predicate>> predicates;
-	bool exact = true;
-
-	for (auto &child : conj.children) {
-		auto converted = TryConvertExpression(*child, get);
-		if (converted) {
-			exact &= converted.exact;
-			predicates.push_back(std::move(converted.predicate));
-			continue;
+		if (conj.type == ExpressionType::CONJUNCTION_AND) {
+			auto result = paimon::PredicateBuilder::And(predicates);
+			return result.ok() ? ConvertedPredicate {std::move(result.value()), exact} : ConvertedPredicate {};
+		} else if (conj.type == ExpressionType::CONJUNCTION_OR) {
+			auto result = paimon::PredicateBuilder::Or(predicates);
+			return result.ok() ? ConvertedPredicate {std::move(result.value()), exact} : ConvertedPredicate {};
 		}
 
-		D_ASSERT(!converted);
-
-		// For AND: skip unconvertible children (they stay in DuckDB's filter,
-		// and the result is no longer exact).
-		// For OR: the entire OR must be convertible, otherwise give up.
-		if (conj.type == ExpressionType::CONJUNCTION_OR) {
-			return {};
-		}
-		exact = false;
-	}
-
-	// No predicate parsed.
-	if (predicates.empty()) {
 		return {};
 	}
 
-	if (conj.type == ExpressionType::CONJUNCTION_AND) {
-		auto result = paimon::PredicateBuilder::And(predicates);
-		return result.ok() ? ConvertedPredicate {std::move(result.value()), exact} : ConvertedPredicate {};
-	} else if (conj.type == ExpressionType::CONJUNCTION_OR) {
-		auto result = paimon::PredicateBuilder::Or(predicates);
-		return result.ok() ? ConvertedPredicate {std::move(result.value()), exact} : ConvertedPredicate {};
-	}
+	// Supported function types for predicate pushdown.
+	// DuckDB's LikeOptimizationRule rewrites LIKE into optimized functions:
+	//   LIKE 'abc%'  → prefix(col, 'abc')   → StartsWith
+	//   LIKE '%abc'  → suffix(col, 'abc')   → EndsWith
+	//   LIKE '%abc%' → contains(col, 'abc') → Contains
+	// The optimizer strips '%' from the pattern, matching paimon-cpp's expectation.
+	// Unrewritten LIKE ('~~') keeps the full pattern (with % and _).
+	enum class PushdownFunction : uint8_t { PREFIX, SUFFIX, CONTAINS, LIKE, UNSUPPORTED };
 
-	return {};
-}
-
-// Supported function types for predicate pushdown.
-// DuckDB's LikeOptimizationRule rewrites LIKE into optimized functions:
-//   LIKE 'abc%'  → prefix(col, 'abc')   → StartsWith
-//   LIKE '%abc'  → suffix(col, 'abc')   → EndsWith
-//   LIKE '%abc%' → contains(col, 'abc') → Contains
-// The optimizer strips '%' from the pattern, matching paimon-cpp's expectation.
-// Unrewritten LIKE ('~~') keeps the full pattern (with % and _).
-enum class PushdownFunction : uint8_t { PREFIX, SUFFIX, CONTAINS, LIKE, UNSUPPORTED };
-
-static PushdownFunction ClassifyFunction(const string &name) {
-	if (name == "prefix") {
-		return PushdownFunction::PREFIX;
-	} else if (name == "suffix") {
-		return PushdownFunction::SUFFIX;
-	} else if (name == "contains") {
-		return PushdownFunction::CONTAINS;
-	} else if (name == "~~") {
-		return PushdownFunction::LIKE;
-	}
-	return PushdownFunction::UNSUPPORTED;
-}
-
-static std::shared_ptr<paimon::Predicate> TryConvertFunction(const BoundFunctionExpression &func,
-                                                             const LogicalGet &get) {
-	// Gate: reject unsupported functions early.
-	auto func_type = ClassifyFunction(func.function.name);
-	if (func_type == PushdownFunction::UNSUPPORTED) {
-		return nullptr;
-	}
-
-	// All supported functions need at least a column ref as the first argument.
-	D_ASSERT(func.children.size() >= 1);
-	if (func.children[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-		return nullptr;
-	}
-
-	// Extract column metadata.
-	auto filter_binding_idx = func.children[0]->Cast<BoundColumnRefExpression>().binding.column_index;
-	auto col_idx = get.GetColumnIds()[filter_binding_idx];
-	auto field_index = col_idx.GetPrimaryIndex();
-	auto &field_name = get.GetColumnName(col_idx);
-	auto paimon_type = PaimonTypeUtils::ConvertFieldType(get.GetColumnType(col_idx));
-
-	// Per-category validation and argument extraction.
-	std::optional<paimon::Literal> pattern_literal;
-
-	switch (func_type) {
-	case PushdownFunction::PREFIX:
-	case PushdownFunction::SUFFIX:
-	case PushdownFunction::CONTAINS:
-	case PushdownFunction::LIKE: {
-		// LIKE-family: require STRING field and a constant pattern argument.
-		if (paimon_type != paimon::FieldType::STRING) {
-			return nullptr;
+	static PushdownFunction ClassifyFunction(const string &name) {
+		if (name == "prefix") {
+			return PushdownFunction::PREFIX;
+		} else if (name == "suffix") {
+			return PushdownFunction::SUFFIX;
+		} else if (name == "contains") {
+			return PushdownFunction::CONTAINS;
+		} else if (name == "~~") {
+			return PushdownFunction::LIKE;
 		}
-		D_ASSERT(func.children.size() == 2);
-		if (func.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return PushdownFunction::UNSUPPORTED;
+	}
+
+	std::shared_ptr<paimon::Predicate> ConvertFunction(const BoundFunctionExpression &func) const {
+		// Gate: reject unsupported functions early.
+		auto func_type = ClassifyFunction(func.function.name);
+		if (func_type == PushdownFunction::UNSUPPORTED) {
 			return nullptr;
 		}
 
-		auto &pattern_value = func.children[1]->Cast<BoundConstantExpression>().value;
-		pattern_literal = PaimonTypeUtils::ConvertLiteral(pattern_value, paimon_type);
-		if (!pattern_literal) {
+		// All supported functions need at least a column ref as the first argument.
+		D_ASSERT(func.children.size() >= 1);
+		if (func.children[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
 			return nullptr;
 		}
-		break;
-	}
-	default:
-		return nullptr;
-	}
 
-	// Dispatch to the corresponding paimon-cpp predicate builder.
-	switch (func_type) {
-	case PushdownFunction::PREFIX: {
-		auto result =
-		    paimon::PredicateBuilder::StartsWith(field_index, field_name, paimon_type, pattern_literal.value());
-		return result.ok() ? std::move(result.value()) : nullptr;
-	}
-	case PushdownFunction::SUFFIX: {
-		auto result = paimon::PredicateBuilder::EndsWith(field_index, field_name, paimon_type, pattern_literal.value());
-		return result.ok() ? std::move(result.value()) : nullptr;
-	}
-	case PushdownFunction::CONTAINS: {
-		auto result = paimon::PredicateBuilder::Contains(field_index, field_name, paimon_type, pattern_literal.value());
-		return result.ok() ? std::move(result.value()) : nullptr;
-	}
-	case PushdownFunction::LIKE: {
-		auto result = paimon::PredicateBuilder::Like(field_index, field_name, paimon_type, pattern_literal.value());
-		return result.ok() ? std::move(result.value()) : nullptr;
-	}
-	default:
-		return nullptr;
-	}
-}
+		// Extract column metadata.
+		auto filter_binding_idx = func.children[0]->Cast<BoundColumnRefExpression>().binding.column_index;
+		auto col_idx = get.GetColumnIds()[filter_binding_idx];
+		auto field_index = col_idx.GetPrimaryIndex();
+		auto &field_name = get.GetColumnName(col_idx);
+		auto paimon_type = PaimonTypeUtils::ConvertFieldType(get.GetColumnType(col_idx));
 
-static ConvertedPredicate TryConvertExpression(const Expression &expr, const LogicalGet &get) {
-	switch (expr.GetExpressionClass()) {
-	case ExpressionClass::BOUND_COMPARISON:
-		return {TryConvertComparison(expr.Cast<BoundComparisonExpression>(), get), true};
-	case ExpressionClass::BOUND_CONJUNCTION:
-		return TryConvertConjunction(expr.Cast<BoundConjunctionExpression>(), get);
-	case ExpressionClass::BOUND_BETWEEN:
-		return {TryConvertBetween(expr.Cast<BoundBetweenExpression>(), get), true};
-	case ExpressionClass::BOUND_OPERATOR:
-		return TryConvertOperator(expr.Cast<BoundOperatorExpression>(), get);
-	case ExpressionClass::BOUND_FUNCTION:
-		return {TryConvertFunction(expr.Cast<BoundFunctionExpression>(), get), true};
-	default:
-		return {};
+		// Per-category validation and argument extraction.
+		std::optional<paimon::Literal> pattern_literal;
+
+		switch (func_type) {
+		case PushdownFunction::PREFIX:
+		case PushdownFunction::SUFFIX:
+		case PushdownFunction::CONTAINS:
+		case PushdownFunction::LIKE: {
+			// LIKE-family: require STRING field and a constant pattern argument.
+			if (paimon_type != paimon::FieldType::STRING) {
+				return nullptr;
+			}
+			D_ASSERT(func.children.size() == 2);
+			if (func.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+				return nullptr;
+			}
+
+			auto &pattern_value = func.children[1]->Cast<BoundConstantExpression>().value;
+			pattern_literal = PaimonTypeUtils::ConvertLiteral(pattern_value, paimon_type);
+			if (!pattern_literal) {
+				return nullptr;
+			}
+			break;
+		}
+		default:
+			return nullptr;
+		}
+
+		// Dispatch to the corresponding paimon-cpp predicate builder.
+		switch (func_type) {
+		case PushdownFunction::PREFIX: {
+			auto result =
+			    paimon::PredicateBuilder::StartsWith(field_index, field_name, paimon_type, pattern_literal.value());
+			return result.ok() ? std::move(result.value()) : nullptr;
+		}
+		case PushdownFunction::SUFFIX: {
+			auto result =
+			    paimon::PredicateBuilder::EndsWith(field_index, field_name, paimon_type, pattern_literal.value());
+			return result.ok() ? std::move(result.value()) : nullptr;
+		}
+		case PushdownFunction::CONTAINS: {
+			auto result =
+			    paimon::PredicateBuilder::Contains(field_index, field_name, paimon_type, pattern_literal.value());
+			return result.ok() ? std::move(result.value()) : nullptr;
+		}
+		case PushdownFunction::LIKE: {
+			auto result = paimon::PredicateBuilder::Like(field_index, field_name, paimon_type, pattern_literal.value());
+			return result.ok() ? std::move(result.value()) : nullptr;
+		}
+		default:
+			return nullptr;
+		}
 	}
-}
+};
 
 static bool TryExtractPartitionFilter(const Expression &expr, const LogicalGet &get,
                                       const unordered_set<string> &part_keys, map<string, string> &part_filter) {
@@ -572,8 +573,9 @@ static void PaimonPushdownFilter(ClientContext &context, LogicalGet &get, Functi
 	auto &bind = bind_data->Cast<PaimonScanBindData>();
 	std::vector<std::shared_ptr<paimon::Predicate>> predicates;
 
+	PaimonPredicateConverter converter {get};
 	for (idx_t i = 0; i < filters.size(); i++) {
-		auto converted = TryConvertExpression(*filters[i], get);
+		auto converted = converter.Convert(*filters[i]);
 		if (converted) {
 			predicates.push_back(std::move(converted.predicate));
 		}
