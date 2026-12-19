@@ -86,6 +86,7 @@ public:
 
 	PaimonBoundRead bound_read;
 	std::vector<std::string> field_names;
+	std::vector<paimon::FieldType> field_types;
 
 	const string &ReadPath() const {
 		return bound_read.table_data_path;
@@ -115,6 +116,7 @@ struct ConvertedPredicate {
 
 struct PaimonPredicateConverter {
 	const LogicalGet &get;
+	const std::vector<paimon::FieldType> &field_types;
 
 	ConvertedPredicate Convert(const Expression &expr) const {
 		switch (expr.GetExpressionClass()) {
@@ -134,6 +136,30 @@ struct PaimonPredicateConverter {
 	}
 
 private:
+	// Mirror paimon-cpp's PredicateValidator::ValidateDataTypeWithSchemaAndPredicate.
+	paimon::FieldType PredicateFieldType(idx_t field_index) const {
+		if (field_index >= field_types.size()) {
+			return paimon::FieldType::UNKNOWN;
+		}
+		switch (field_types[field_index]) {
+		case paimon::FieldType::BOOLEAN:
+		case paimon::FieldType::TINYINT:
+		case paimon::FieldType::SMALLINT:
+		case paimon::FieldType::INT:
+		case paimon::FieldType::BIGINT:
+		case paimon::FieldType::FLOAT:
+		case paimon::FieldType::DOUBLE:
+		case paimon::FieldType::STRING:
+		case paimon::FieldType::BINARY:
+		case paimon::FieldType::TIMESTAMP:
+		case paimon::FieldType::DECIMAL:
+		case paimon::FieldType::DATE:
+			return field_types[field_index];
+		default:
+			return paimon::FieldType::UNKNOWN;
+		}
+	}
+
 	std::shared_ptr<paimon::Predicate> ConvertComparison(const BoundComparisonExpression &comp) const {
 		// early exit: only handle comparison types supported by paimon-cpp
 		switch (comp.type) {
@@ -168,15 +194,15 @@ private:
 
 		auto filter_binding_idx = col_expr->Cast<BoundColumnRefExpression>().binding.column_index;
 		auto col_idx = get.GetColumnIds()[filter_binding_idx];
+		auto field_index = col_idx.GetPrimaryIndex();
 
 		auto val = const_expr->Cast<BoundConstantExpression>().value;
-		auto paimon_type = PaimonTypeUtils::ConvertFieldType(get.GetColumnType(col_idx));
+		auto paimon_type = PredicateFieldType(field_index);
 		auto literal = PaimonTypeUtils::ConvertLiteral(val, paimon_type);
 		if (!literal) {
 			return nullptr;
 		}
 
-		auto field_index = col_idx.GetPrimaryIndex();
 		auto &field_name = get.GetColumnName(col_idx);
 
 		switch (comparison_type) {
@@ -206,7 +232,8 @@ private:
 
 		auto filter_binding_idx = between.input->Cast<BoundColumnRefExpression>().binding.column_index;
 		auto col_idx = get.GetColumnIds()[filter_binding_idx];
-		auto paimon_type = PaimonTypeUtils::ConvertFieldType(get.GetColumnType(col_idx));
+		auto field_index = col_idx.GetPrimaryIndex();
+		auto paimon_type = PredicateFieldType(field_index);
 
 		auto lower_literal =
 		    PaimonTypeUtils::ConvertLiteral(between.lower->Cast<BoundConstantExpression>().value, paimon_type);
@@ -216,7 +243,6 @@ private:
 			return nullptr;
 		}
 
-		auto field_index = col_idx.GetPrimaryIndex();
 		auto &field_name = get.GetColumnName(col_idx);
 
 		// Decompose into two comparison predicates combined with AND.  paimon-cpp's
@@ -271,8 +297,11 @@ private:
 		// Get column index and name.
 		auto filter_binding_idx = op.children[0]->Cast<BoundColumnRefExpression>().binding.column_index;
 		auto col_idx = get.GetColumnIds()[filter_binding_idx];
-		auto paimon_type = PaimonTypeUtils::ConvertFieldType(get.GetColumnType(col_idx));
 		auto field_index = col_idx.GetPrimaryIndex();
+		auto paimon_type = PredicateFieldType(field_index);
+		if (paimon_type == paimon::FieldType::UNKNOWN) {
+			return {};
+		}
 		auto &field_name = get.GetColumnName(col_idx);
 
 		switch (op.type) {
@@ -408,7 +437,7 @@ private:
 		auto col_idx = get.GetColumnIds()[filter_binding_idx];
 		auto field_index = col_idx.GetPrimaryIndex();
 		auto &field_name = get.GetColumnName(col_idx);
-		auto paimon_type = PaimonTypeUtils::ConvertFieldType(get.GetColumnType(col_idx));
+		auto paimon_type = PredicateFieldType(field_index);
 
 		// Per-category validation and argument extraction.
 		std::optional<paimon::Literal> pattern_literal;
@@ -428,6 +457,20 @@ private:
 			}
 
 			auto &pattern_value = func.children[1]->Cast<BoundConstantExpression>().value;
+			if (pattern_value.IsNull()) {
+				return nullptr;
+			}
+			if (func_type == PushdownFunction::LIKE) {
+				// DuckDB's default LIKE treats '\' as a literal character and lets '_'
+				// match line terminators, whereas paimon-cpp's Like and Arrow's
+				// match_like treat '\' as an escape character (and paimon-cpp excludes
+				// line terminators from '_'). Skip pushdown when the pattern contains
+				// '\' or '_'.
+				auto pattern_str = pattern_value.GetValue<string>();
+				if (pattern_str.find('\\') != string::npos || pattern_str.find('_') != string::npos) {
+					return nullptr;
+				}
+			}
 			pattern_literal = PaimonTypeUtils::ConvertLiteral(pattern_value, paimon_type);
 			if (!pattern_literal) {
 				return nullptr;
@@ -573,7 +616,7 @@ static void PaimonPushdownFilter(ClientContext &context, LogicalGet &get, Functi
 	auto &bind = bind_data->Cast<PaimonScanBindData>();
 	std::vector<std::shared_ptr<paimon::Predicate>> predicates;
 
-	PaimonPredicateConverter converter {get};
+	PaimonPredicateConverter converter {get, bind.field_types};
 	for (idx_t i = 0; i < filters.size(); i++) {
 		auto converted = converter.Convert(*filters[i]);
 		if (converted) {
@@ -805,6 +848,11 @@ static unique_ptr<FunctionData> PaimonScanBind(ClientContext &context, TableFunc
 	}
 	read.table_schema_json = std::move(json_schema_result).value();
 	bind_data->field_names = table_schema->FieldNames();
+	bind_data->field_types.reserve(bind_data->field_names.size());
+	for (const auto &name : bind_data->field_names) {
+		auto field_type = table_schema->GetFieldType(name);
+		bind_data->field_types.push_back(field_type.ok() ? field_type.value() : paimon::FieldType::UNKNOWN);
+	}
 
 	read.branch = target.branch;
 	read.read_schema_id = data_schema->Id();
