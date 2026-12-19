@@ -292,6 +292,11 @@ static BindInfo PaimonScanBindInfo(TableFunctionGetBindInfoInput &input) {
 	return info;
 }
 
+// LogicalGet names can be SQL aliases. Paimon needs the schema name at the same ordinal as the predicate.
+static const string &GetPaimonFieldName(const LogicalGet &get, idx_t field_index) {
+	return get.bind_data->Cast<PaimonScanBindData>().field_names.at(field_index);
+}
+
 static std::shared_ptr<paimon::Predicate> TryConvertComparison(const BoundFunctionExpression &comp,
                                                                const LogicalGet &get) {
 	// early exit: only handle comparison types supported by paimon-cpp
@@ -336,7 +341,7 @@ static std::shared_ptr<paimon::Predicate> TryConvertComparison(const BoundFuncti
 	}
 
 	auto field_index = col_idx.GetPrimaryIndex();
-	auto &field_name = get.GetColumnName(col_idx).GetIdentifierName();
+	auto &field_name = GetPaimonFieldName(get, field_index);
 
 	switch (comparison_type) {
 	case ExpressionType::COMPARE_EQUAL:
@@ -378,7 +383,7 @@ static std::shared_ptr<paimon::Predicate> TryConvertBetween(const BoundFunctionE
 	}
 
 	auto field_index = col_idx.GetPrimaryIndex();
-	auto &field_name = get.GetColumnName(col_idx).GetIdentifierName();
+	auto &field_name = GetPaimonFieldName(get, field_index);
 
 	// Decompose into two comparison predicates combined with AND.  paimon-cpp's
 	// Between() is itself just GreaterOrEqual + LessOrEqual + And, so there is no
@@ -435,7 +440,7 @@ static std::shared_ptr<paimon::Predicate> TryConvertOperator(const BoundOperator
 	auto col_idx = get.GetColumnIds()[filter_binding_idx];
 	auto paimon_type = PaimonTypeUtils::ConvertFieldType(get.GetColumnType(col_idx));
 	auto field_index = col_idx.GetPrimaryIndex();
-	auto &field_name = get.GetColumnName(col_idx).GetIdentifierName();
+	auto &field_name = GetPaimonFieldName(get, field_index);
 
 	switch (op.GetExpressionType()) {
 	case ExpressionType::OPERATOR_IS_NULL:
@@ -564,7 +569,7 @@ static std::shared_ptr<paimon::Predicate> TryConvertFunction(const BoundFunction
 	auto filter_binding_idx = func.GetChildren()[0]->Cast<BoundColumnRefExpression>().Binding().column_index;
 	auto col_idx = get.GetColumnIds()[filter_binding_idx];
 	auto field_index = col_idx.GetPrimaryIndex();
-	auto &field_name = get.GetColumnName(col_idx).GetIdentifierName();
+	auto &field_name = GetPaimonFieldName(get, field_index);
 	auto paimon_type = PaimonTypeUtils::ConvertFieldType(get.GetColumnType(col_idx));
 
 	// Per-category validation and argument extraction.
@@ -663,7 +668,7 @@ static bool TryExtractPartitionFilter(const Expression &expr, const LogicalGet &
 		}
 
 		auto col_idx = get.GetColumnIds()[col_expr->Cast<BoundColumnRefExpression>().Binding().column_index];
-		auto &col_name = get.GetColumnName(col_idx).GetIdentifierName();
+		auto &col_name = GetPaimonFieldName(get, col_idx.GetPrimaryIndex());
 
 		// Only extract filters on partition key columns.
 		if (part_keys.find(col_name) == part_keys.end()) {
