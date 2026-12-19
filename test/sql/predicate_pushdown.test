@@ -440,3 +440,148 @@ SELECT count(*) FROM paimon_scan('{TEST_DIR}/not_partial_pushdown/demo.db/t', de
 WHERE NOT (id IS NOT NULL);
 ----
 0
+
+# predicate pushdown: IS NULL / IS NOT NULL on unsupported Paimon predicate types
+statement ok
+ATTACH '{TEST_DIR}/pushdown_guards' AS pm_guard (TYPE paimon);
+
+statement ok
+CREATE SCHEMA pm_guard.demo;
+
+statement ok
+CREATE TABLE pm_guard.demo.complex_t (
+    id INTEGER,
+    arr INTEGER[],
+    rec STRUCT(a INTEGER),
+    mp MAP(VARCHAR, INTEGER)
+);
+
+statement ok
+INSERT INTO pm_guard.demo.complex_t VALUES
+    (1, [1, 2], {'a': 10}, MAP {'k': 1}),
+    (2, NULL, NULL, NULL);
+
+query I
+SELECT id FROM pm_guard.demo.complex_t WHERE arr IS NULL;
+----
+2
+
+query I
+SELECT id FROM pm_guard.demo.complex_t WHERE arr IS NOT NULL;
+----
+1
+
+query I
+SELECT id FROM pm_guard.demo.complex_t WHERE rec IS NULL;
+----
+2
+
+query I
+SELECT id FROM pm_guard.demo.complex_t WHERE mp IS NOT NULL;
+----
+1
+
+# Paimon BLOB (Arrow large_binary) is rejected by paimon-cpp PredicateValidator;
+# IS NULL / IS NOT NULL on BLOB must skip pushdown instead of failing.
+statement ok
+CREATE TABLE pm_guard.demo.blob_t (id INTEGER);
+
+statement ok
+DETACH pm_guard;
+
+statement ok
+COPY (SELECT $${
+  "version": 3, "id": 0,
+  "fields": [
+    {"id": 0, "name": "id", "type": "INT"},
+    {"id": 1, "name": "payload", "type": "BLOB"}
+  ],
+  "highestFieldId": 1,
+  "partitionKeys": [],
+  "primaryKeys": [],
+  "options": {"file.format": "parquet", "manifest.format": "avro", "row-tracking.enabled": "true", "data-evolution.enabled": "true"},
+  "timeMillis": 0
+}$$) TO '{TEST_DIR}/pushdown_guards/demo.db/blob_t/schema/schema-0' (HEADER false, QUOTE '', ESCAPE '');
+
+statement ok
+ATTACH '{TEST_DIR}/pushdown_guards' AS pm_guard (TYPE paimon);
+
+statement ok
+INSERT INTO pm_guard.demo.blob_t VALUES (1, 'hello'::BLOB), (2, NULL);
+
+query I
+SELECT id FROM pm_guard.demo.blob_t WHERE payload IS NULL;
+----
+2
+
+query I
+SELECT id FROM pm_guard.demo.blob_t WHERE payload IS NOT NULL;
+----
+1
+
+# predicate pushdown: NULL literals when expression_rewriter is disabled must not throw
+statement ok
+CREATE TABLE pm_guard.demo.null_lit_t (id INTEGER, label VARCHAR);
+
+statement ok
+INSERT INTO pm_guard.demo.null_lit_t VALUES
+    (1, 'a\b'),
+    (2, 'foo\'),
+    (3, 'a' || chr(10) || 'b'),
+    (4, 'axbxc');
+
+statement ok
+SET disabled_optimizers = 'expression_rewriter';
+
+query I
+SELECT count(*) FROM pm_guard.demo.null_lit_t WHERE id = NULL;
+----
+0
+
+query I
+SELECT count(*) FROM pm_guard.demo.null_lit_t WHERE id BETWEEN NULL AND 5;
+----
+0
+
+query I
+SELECT count(*) FROM pm_guard.demo.null_lit_t WHERE label LIKE NULL;
+----
+0
+
+# Keep expression_rewriter disabled so wildcard-free LIKE patterns stay as raw ~~
+# and exercise the backslash pushdown guard.
+query I
+SELECT id FROM pm_guard.demo.null_lit_t WHERE label LIKE 'a\b';
+----
+1
+
+query I
+SELECT id FROM pm_guard.demo.null_lit_t WHERE label LIKE 'foo\';
+----
+2
+
+statement ok
+RESET disabled_optimizers;
+
+# predicate pushdown: raw LIKE patterns with '\' or '_' must preserve DuckDB semantics
+# even with default optimizers enabled (mid-string '%' prevents rewrite to =/prefix/suffix/contains).
+query I
+SELECT id FROM pm_guard.demo.null_lit_t WHERE label LIKE 'a%\b';
+----
+1
+
+query I
+SELECT id FROM pm_guard.demo.null_lit_t WHERE label LIKE 'f%o\';
+----
+2
+
+query I
+SELECT id FROM pm_guard.demo.null_lit_t WHERE label LIKE 'a_b' ORDER BY id;
+----
+1
+3
+
+query I
+SELECT id FROM pm_guard.demo.null_lit_t WHERE label LIKE 'a%b%c';
+----
+4

@@ -596,12 +596,12 @@ TEST_CASE_METHOD(BindingFixture, "Paimon metadata: unsupported conjuncts retain 
 	    make_uniq<BoundColumnRefExpression>(bound.types[0], ColumnBinding(TableIndex(0), ProjectionIndex(0))),
 	    make_uniq<BoundConstantExpression>(Value(7))));
 	const auto first_residual = filters[0]->ToString();
-	if (kind != 0) {
-		// These manually constructed callback inputs bypass SQL binder casts and
-		// NULL simplification. Preserve the existing native boundary errors;
-		// they are not successful pruning or empty-result evidence.
+	if (kind == 2) {
+		// Manually constructed out-of-range callback inputs bypass SQL binder
+		// casts. Preserve the existing native boundary error; it is not
+		// successful pruning or empty-result evidence.
 		REQUIRE_THROWS_WITH(bound.function.pushdown_complex_filter(*reader.context, get, bound.data.get(), filters),
-		                    Catch::Contains(kind == 1 ? "literal cannot be NULL" : "out of range"));
+		                    Catch::Contains("out of range"));
 		REQUIRE(filters.size() == 2);
 		REQUIRE(filters[0]->ToString() == first_residual);
 		SQL(reader, "SELECT 42");
