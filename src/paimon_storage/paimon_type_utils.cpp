@@ -71,7 +71,7 @@ paimon::FieldType PaimonTypeUtils::ConvertFieldType(const LogicalType &type) {
 
 std::optional<paimon::Literal> PaimonTypeUtils::ConvertLiteral(const Value &value, paimon::FieldType field_type) {
 	if (value.IsNull()) {
-		throw IOException("literal cannot be NULL");
+		return std::nullopt;
 	}
 
 	switch (field_type) {
