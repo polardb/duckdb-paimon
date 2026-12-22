@@ -308,6 +308,8 @@ struct ConvertedPredicate {
 struct PaimonPredicateConverter {
 	const LogicalGet &get;
 	const std::vector<paimon::FieldType> &field_types;
+	// LogicalGet names may be SQL aliases. Match the bound field type and name by schema ordinal.
+	const std::vector<std::string> &field_names;
 
 	ConvertedPredicate Convert(const Expression &expr) const {
 		switch (expr.GetExpressionClass()) {
@@ -396,7 +398,7 @@ private:
 			return nullptr;
 		}
 
-		auto &field_name = get.GetColumnName(col_idx).GetIdentifierName();
+		auto &field_name = field_names.at(field_index);
 
 		switch (comparison_type) {
 		case ExpressionType::COMPARE_EQUAL:
@@ -437,7 +439,7 @@ private:
 			return nullptr;
 		}
 
-		auto &field_name = get.GetColumnName(col_idx).GetIdentifierName();
+		auto &field_name = field_names.at(field_index);
 
 		// Decompose into two comparison predicates combined with AND.  paimon-cpp's
 		// Between() is itself just GreaterOrEqual + LessOrEqual + And, so there is no
@@ -496,7 +498,7 @@ private:
 		if (paimon_type == paimon::FieldType::UNKNOWN) {
 			return {};
 		}
-		auto &field_name = get.GetColumnName(col_idx).GetIdentifierName();
+		auto &field_name = field_names.at(field_index);
 
 		switch (op.GetExpressionType()) {
 		case ExpressionType::OPERATOR_IS_NULL:
@@ -630,7 +632,7 @@ private:
 		auto filter_binding_idx = func.GetChildren()[0]->Cast<BoundColumnRefExpression>().Binding().column_index;
 		auto col_idx = get.GetColumnIds()[filter_binding_idx];
 		auto field_index = col_idx.GetPrimaryIndex();
-		auto &field_name = get.GetColumnName(col_idx).GetIdentifierName();
+		auto &field_name = field_names.at(field_index);
 		auto paimon_type = PredicateFieldType(field_index);
 
 		// Per-category validation and argument extraction.
@@ -702,7 +704,7 @@ private:
 	}
 };
 
-static bool TryExtractPartitionFilter(const Expression &expr, const LogicalGet &get,
+static bool TryExtractPartitionFilter(const Expression &expr, const PaimonPredicateConverter &converter,
                                       const unordered_set<string> &part_keys, map<string, string> &part_filter) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_FUNCTION: {
@@ -726,8 +728,8 @@ static bool TryExtractPartitionFilter(const Expression &expr, const LogicalGet &
 			break;
 		}
 
-		auto col_idx = get.GetColumnIds()[col_expr->Cast<BoundColumnRefExpression>().Binding().column_index];
-		auto &col_name = get.GetColumnName(col_idx).GetIdentifierName();
+		auto col_idx = converter.get.GetColumnIds()[col_expr->Cast<BoundColumnRefExpression>().Binding().column_index];
+		auto &col_name = converter.field_names.at(col_idx.GetPrimaryIndex());
 
 		// Only extract filters on partition key columns.
 		if (part_keys.find(col_name) == part_keys.end()) {
@@ -754,7 +756,7 @@ static bool TryExtractPartitionFilter(const Expression &expr, const LogicalGet &
 			// An AND branch may mix partition and non-partition predicates.
 			// Keep any partition constraints we can extract and leave the
 			// original expression for DuckDB to re-check.
-			if (TryExtractPartitionFilter(*child, get, part_keys, part_filter)) {
+			if (TryExtractPartitionFilter(*child, converter, part_keys, part_filter)) {
 				matched = true;
 			}
 		}
@@ -766,13 +768,14 @@ static bool TryExtractPartitionFilter(const Expression &expr, const LogicalGet &
 	return false;
 }
 
-static vector<map<string, string>> TryExtractPartitionFilters(const Expression &filter, const LogicalGet &get,
+static vector<map<string, string>> TryExtractPartitionFilters(const Expression &filter,
+                                                              const PaimonPredicateConverter &converter,
                                                               const unordered_set<string> &part_keys) {
 	switch (filter.GetExpressionClass()) {
 	// Single comparison: extract as one partition filter.
 	case ExpressionClass::BOUND_FUNCTION: {
 		map<string, string> part_filter;
-		if (TryExtractPartitionFilter(filter, get, part_keys, part_filter)) {
+		if (TryExtractPartitionFilter(filter, converter, part_keys, part_filter)) {
 			return {std::move(part_filter)};
 		}
 		break;
@@ -783,14 +786,14 @@ static vector<map<string, string>> TryExtractPartitionFilters(const Expression &
 		auto &conj = filter.Cast<BoundConjunctionExpression>();
 		if (conj.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
 			map<string, string> part_filter;
-			if (TryExtractPartitionFilter(filter, get, part_keys, part_filter)) {
+			if (TryExtractPartitionFilter(filter, converter, part_keys, part_filter)) {
 				return {std::move(part_filter)};
 			}
 		} else if (conj.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
 			vector<map<string, string>> filters;
 			for (auto &child : conj.GetChildren()) {
 				map<string, string> part_filter;
-				if (!TryExtractPartitionFilter(*child, get, part_keys, part_filter)) {
+				if (!TryExtractPartitionFilter(*child, converter, part_keys, part_filter)) {
 					return {};
 				}
 				filters.push_back(std::move(part_filter));
@@ -810,7 +813,7 @@ static void PaimonPushdownFilter(ClientContext &context, LogicalGet &get, Functi
 	auto &bind = bind_data->Cast<PaimonScanBindData>();
 	std::vector<std::shared_ptr<paimon::Predicate>> predicates;
 
-	PaimonPredicateConverter converter {get, bind.field_types};
+	PaimonPredicateConverter converter {get, bind.field_types, bind.field_names};
 	for (idx_t i = 0; i < filters.size(); i++) {
 		auto converted = converter.Convert(*filters[i]);
 		if (converted) {
@@ -850,7 +853,7 @@ static void PaimonPushdownFilter(ClientContext &context, LogicalGet &get, Functi
 
 		vector<vector<map<string, string>>> per_expr;
 		for (idx_t i = 0; i < filters.size(); i++) {
-			auto part_filter = TryExtractPartitionFilters(*filters[i], get, part_keys);
+			auto part_filter = TryExtractPartitionFilters(*filters[i], converter, part_keys);
 			// Filters unrelated to partition keys produce an empty vector
 			// and are excluded from the cross-product below.
 			if (!part_filter.empty()) {

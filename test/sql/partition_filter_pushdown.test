@@ -77,6 +77,14 @@ WHERE dt = '2024-02-01';
 ----
 15	1	57	4350
 
+# Swapping the partition key names must still prune on the physical dt field.
+query IIII
+SELECT count(*), min(id), max(id), sum(value)::BIGINT
+FROM paimon_scan('./data/__test_part_filter.db/t1', debug_expected_splits=3) AS t(id, region, dt, value)
+WHERE region = '2024-02-01';
+----
+15	1	57	4350
+
 query I
 WITH direct AS (
     SELECT * FROM paimon_scan('./data/__test_part_filter.db/t1', debug_expected_splits=3)
