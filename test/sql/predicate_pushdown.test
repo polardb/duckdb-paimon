@@ -9,6 +9,50 @@ SELECT count(*) FROM paimon_scan('./data/testdb.db/testtbl', debug_expected_spli
 ----
 9
 
+# The third field is f2 even when its SQL name is new or shadows f1.
+query I rowsort
+SELECT f1 FROM paimon_scan('./data/testdb.db/testtbl') WHERE f2 = 0;
+----
+1
+2
+3
+
+query I rowsort
+SELECT x FROM paimon_scan('./data/testdb.db/testtbl') AS t(name, x, y) WHERE y = 0;
+----
+1
+2
+3
+
+query I rowsort
+SELECT f2 FROM paimon_scan('./data/testdb.db/testtbl') AS t(f0, f2, f1) WHERE f1 = 0;
+----
+1
+2
+3
+
+# Reverse the filter and projection. Preserve all three matching rows.
+query II rowsort
+SELECT f1, f2 FROM paimon_scan('./data/testdb.db/testtbl') AS t(f0, f2, f1) WHERE f2 = 3;
+----
+0	3
+1	3
+2	3
+
+# Check aliases in range, IN and string predicates.
+query I rowsort
+SELECT name FROM paimon_scan('./data/testdb.db/testtbl') AS t(name, x, y)
+WHERE x BETWEEN 1 AND 2 AND y IN (0, 2) AND name LIKE '%a%';
+----
+Cathy
+David
+Frank
+
+# Aliased predicates still prune impossible splits.
+query I
+SELECT name FROM paimon_scan('./data/testdb.db/testtbl', debug_expected_splits=0) AS t(name, x, y) WHERE y = 3;
+----
+
 # predicate pushdown: equality
 query II
 SELECT f0, f1 FROM paimon_scan('./data/testdb.db/testtbl') WHERE f1 = 1;
