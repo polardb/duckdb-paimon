@@ -1,0 +1,13 @@
+diff --git a/cmake_modules/ThirdpartyToolchain.cmake b/cmake_modules/ThirdpartyToolchain.cmake
+--- a/cmake_modules/ThirdpartyToolchain.cmake
++++ b/cmake_modules/ThirdpartyToolchain.cmake
+@@ -2259,6 +2259,9 @@ macro(build_arrow)
+         -DSnappy_ROOT=${ARROW_SNAPPY_ROOT}
+         -DLZ4_ROOT=${ARROW_LZ4_ROOT}
+         -Dre2_ROOT=${ARROW_RE2_ROOT}
++        # uriparser 1.0.2 sets _DEFAULT_SOURCE without _GNU_SOURCE, which omits
++        # reallocarray() on glibc <= 2.28 (manylinux_2_28) under GCC 14.
++        -DHAVE_REALLOCARRAY=OFF
+         -DBUILD_WARNING_LEVEL=PRODUCTION)
+ 
+     set(ARROW_CONFIGURE SOURCE_SUBDIR "cpp" CMAKE_ARGS ${ARROW_CMAKE_ARGS})

@@ -31,7 +31,7 @@ Mention other affected versions in the issue or pull request if a fix may need t
 
 ## Code Style and Scope
 
-- Use C++17 and the `duckdb` namespace.
+- Use C++20 and the `duckdb` namespace.
 - Prefer DuckDB utility types such as `unique_ptr`, `make_uniq`, and `optional_ptr`.
 - Include an Apache License 2.0 header in new source files, following existing files.
 - Follow DuckDB's code style and run `make format-fix` before submitting C++ changes. Review the resulting diff for unrelated formatting changes.
