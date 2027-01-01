@@ -1087,13 +1087,23 @@ static unique_ptr<FunctionData> PaimonScanBind(ClientContext &context, TableFunc
 		}
 		read.deferred_error = scanner.status();
 	}
-	auto snapshots = PaimonSnapshotResolver::ListWithRetry(
-	    [&]() { return paimon_catalog->ListSnapshots(target.base_identifier, read.branch); });
-	if (!snapshots.ok()) {
-		throw IOException(snapshots.status().ToString());
+	paimon::Result<std::optional<int64_t>> selected = std::optional<int64_t>();
+	if (!requested_snapshot && !timestamp) {
+		auto latest = PaimonSnapshotResolver::ListWithRetry(
+		    [&]() { return paimon_catalog->GetLatestSnapshot(target.base_identifier, read.branch); });
+		if (!latest.ok()) {
+			throw IOException(latest.status().ToString());
+		}
+		selected = PaimonSnapshotResolver::ResolveLatest(latest.value(), read.read_schema_id);
+	} else {
+		auto snapshots = PaimonSnapshotResolver::ListWithRetry(
+		    [&]() { return paimon_catalog->ListSnapshots(target.base_identifier, read.branch); });
+		if (!snapshots.ok()) {
+			throw IOException(snapshots.status().ToString());
+		}
+		selected =
+		    PaimonSnapshotResolver::Resolve(snapshots.value(), requested_snapshot, timestamp, read.read_schema_id);
 	}
-	auto selected =
-	    PaimonSnapshotResolver::Resolve(snapshots.value(), requested_snapshot, timestamp, read.read_schema_id);
 	if (!selected.ok()) {
 		throw BinderException(selected.status().ToString());
 	}

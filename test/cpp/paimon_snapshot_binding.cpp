@@ -852,11 +852,28 @@ TEST_CASE_METHOD(BindingFixture, "Paimon binding: corrupt snapshot metadata", "[
 	CAPTURE(static_cast<int>(entry), warehouse);
 	SQL(writer, "INSERT INTO pm.race.t VALUES (1,10)");
 	SQL(writer, "INSERT INTO pm.race.t VALUES (2,20)");
-	// ListSnapshots reads retained history, not just the newest snapshot.
-	const auto path = warehouse + "/race.db/t/snapshot/snapshot-1";
-	REQUIRE(std::filesystem::exists(path));
+	// Latest-snapshot binding uses GetLatestSnapshot and does not touch older
+	// retained snapshots; historical selectors still read snapshot history.
+	const auto old_path = warehouse + "/race.db/t/snapshot/snapshot-1";
+	REQUIRE(std::filesystem::exists(old_path));
 	{
-		std::ofstream corrupt(path, std::ios::trunc);
+		std::ofstream corrupt(old_path, std::ios::trunc);
+		corrupt << "not valid snapshot JSON";
+		corrupt.close();
+		REQUIRE_FALSE(corrupt.fail());
+	}
+	auto latest = Bind(reader, warehouse, entry);
+	ExpectRows(Read(reader, latest), {{Value(1), Value(10)}, {Value(2), Value(20)}});
+	if (entry != Entry::CATALOG) {
+		named_argument_map_t parameters;
+		parameters["snapshot_from_id"] = Value::BIGINT(1);
+		REQUIRE_THROWS_WITH(Bind(reader, warehouse, entry, "t", parameters), Catch::Contains("deserialize failed"));
+	}
+	// A corrupt latest snapshot must fail binding rather than look empty.
+	const auto latest_path = warehouse + "/race.db/t/snapshot/snapshot-2";
+	REQUIRE(std::filesystem::exists(latest_path));
+	{
+		std::ofstream corrupt(latest_path, std::ios::trunc);
 		corrupt << "not valid snapshot JSON";
 		corrupt.close();
 		REQUIRE_FALSE(corrupt.fail());

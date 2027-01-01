@@ -129,6 +129,18 @@ struct RestBranchFixture {
 					                     "application/json");
 				}
 				return;
+			} else if (request.path == selected + "/snapshot") {
+				if (fail_snapshots) {
+					response.status = 400;
+					response.set_content(R"({"code":400,"message":"snapshot lookup deliberately failed"})",
+					                     "application/json");
+				} else {
+					response.status = 404;
+					response.set_content(
+					    R"({"code":404,"resourceType":"SNAPSHOT","resourceName":"t","message":"snapshot not found"})",
+					    "application/json");
+				}
+				return;
 			} else if (request.path == selected + "/snapshots") {
 				response.status = fail_snapshots ? 400 : 200;
 				response.set_content(fail_snapshots ? R"({"code":400,"message":"snapshot listing deliberately failed"})"
@@ -214,7 +226,7 @@ struct RestBranchFixture {
 		REQUIRE_THAT(result->GetError(), Catch::Contains("selected branch schema unavailable"));
 	}
 
-	RestBoundScan Bind(const std::string &table) {
+	RestBoundScan Bind(const std::string &table, const named_argument_map_t &extra_parameters = {}) {
 		connection.BeginTransaction();
 		try {
 			RestBoundScan bound;
@@ -225,7 +237,7 @@ struct RestBranchFixture {
 			vector<Value> args {Value("branch-test"), Value("db"), Value(table)};
 			// Attached tables supply these catalog options directly to the bind callback;
 			// paimon_scan's SQL named parameters intentionally do not expose them.
-			named_argument_map_t parameters;
+			named_argument_map_t parameters = extra_parameters;
 			parameters["metastore"] = Value("rest");
 			parameters["uri"] = Value(uri);
 			parameters["token_provider"] = Value("bear");
@@ -292,7 +304,7 @@ void CheckEmptyBranch(const std::string &table, bool option_dev, bool dev) {
 	if (option_dev && dev) {
 		expected.push_back(fixture.base);
 	}
-	expected.insert(expected.end(), {selected, selected, selected + "/snapshots"});
+	expected.insert(expected.end(), {selected, selected, selected + "/snapshot"});
 	if (option_dev && dev) {
 		expected.push_back(fixture.base);
 	}
@@ -314,7 +326,17 @@ TEST_CASE("Paimon REST branch: explicit dev uses branch schema and location", "[
 
 TEST_CASE("Paimon REST branch: snapshot HTTP failure is not empty success", "[paimon][rest_branch]") {
 	RestBranchFixture fixture(false, true, true);
-	REQUIRE_THROWS_WITH(fixture.Bind("t$branch_dev"), Catch::Contains("snapshot listing deliberately failed"));
+	REQUIRE_THROWS_WITH(fixture.Bind("t$branch_dev"), Catch::Contains("snapshot lookup deliberately failed"));
+	const auto selected = fixture.base + "$branch_dev";
+	fixture.CheckRequests({"/v1/config", selected, selected, selected + "/snapshot"});
+}
+
+TEST_CASE("Paimon REST branch: explicit snapshot selector lists snapshots", "[paimon][rest_branch]") {
+	RestBranchFixture fixture(false, true, true);
+	named_argument_map_t parameters;
+	parameters["snapshot_from_id"] = Value::BIGINT(1);
+	REQUIRE_THROWS_WITH(fixture.Bind("t$branch_dev", parameters),
+	                    Catch::Contains("snapshot listing deliberately failed"));
 	const auto selected = fixture.base + "$branch_dev";
 	fixture.CheckRequests({"/v1/config", selected, selected, selected + "/snapshots"});
 }
