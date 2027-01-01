@@ -16,7 +16,7 @@ make test # run tests (release)
 
 ## Code conventions
 
-- C++17, `duckdb` namespace throughout
+- C++20, `duckdb` namespace throughout
 - Use DuckDB utility types: `unique_ptr`, `make_uniq`, `optional_ptr`
 - Apache License 2.0 header required on all new source files
 - Code style is inherited from DuckDB (`.clang-format` delegates to `duckdb/.clang-format`). Run `make format-fix` to auto-format before committing

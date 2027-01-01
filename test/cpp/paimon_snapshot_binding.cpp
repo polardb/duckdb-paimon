@@ -493,12 +493,13 @@ TEST_CASE_METHOD(BindingFixture, "Paimon metadata: exact predicate depth boundar
 TEST_CASE_METHOD(BindingFixture, "Paimon metadata: deferred unsupported stays unavailable",
                  "[paimon][snapshot_binding][scan_metadata]") {
 	const auto entry = GENERATE(Entry::PATH, Entry::THREE_PART, Entry::CATALOG);
-	SQL(writer, "CREATE TABLE pm.race.unsupported_metadata (id INTEGER PRIMARY KEY)");
+	SQL(writer, "CREATE TABLE pm.race.unsupported_metadata (id INTEGER PRIMARY KEY) WITH "
+	            "('data-file.external-paths.strategy'='specific-fs')");
 	auto bound = Bind(reader, warehouse, entry, "unsupported_metadata");
 	auto info = ScanMetadata(reader, bound);
 	REQUIRE(info.options.empty());
-	REQUIRE_THROWS_WITH(Read(reader, bound), Catch::Contains("do not support pk table bucket=-1"));
-	REQUIRE_THROWS_WITH(Count(reader, bound), Catch::Contains("do not support pk table bucket=-1"));
+	REQUIRE_THROWS_WITH(Read(reader, bound), Catch::Contains("do not support specific-fs external path strategy"));
+	REQUIRE_THROWS_WITH(Count(reader, bound), Catch::Contains("do not support specific-fs external path strategy"));
 	SQL(reader, "EXPLAIN SELECT * FROM pm.race.unsupported_metadata");
 }
 
@@ -808,20 +809,23 @@ TEST_CASE_METHOD(BindingFixture, "Paimon binding: missing branch and fallback", 
 	CAPTURE(static_cast<int>(entry), warehouse);
 	SQL(writer, "INSERT INTO pm.race.t VALUES (1,10)");
 	CopyBranch(warehouse + "/race.db/t");
-	// The filesystem catalog currently loads main's schema for a missing branch;
-	// the branch-aware native scanner then rejects it. This must not become
-	// an empty/main read, regardless of the scan entrypoint.
-	const auto missing = Catch::Contains("not found latest schema");
-	REQUIRE_THROWS_WITH(Bind(reader, warehouse, entry, "t$branch_missing"), missing);
+	// The filesystem catalog loads schemas from the requested branch and reports
+	// NotExist for missing branches. Attached catalog lookups surface missing
+	// branch identifiers as missing tables; table-option branch targets preserve
+	// the physical entry and fail during scan binding.
+	const auto missing_explicit =
+	    entry == Entry::CATALOG ? Catch::Contains("does not exist") : Catch::Contains("Not exist");
+	const auto missing_option = Catch::Contains("Not exist");
+	REQUIRE_THROWS_WITH(Bind(reader, warehouse, entry, "t$branch_missing"), missing_explicit);
 	// Nonempty names are not trimmed to an existing branch.
-	REQUIRE_THROWS_WITH(Bind(reader, warehouse, entry, "t$branch_ dev "), missing);
+	REQUIRE_THROWS_WITH(Bind(reader, warehouse, entry, "t$branch_ dev "), missing_explicit);
 	SetSchemaOption(warehouse + "/race.db/t/schema/schema-0", "branch", " dev ");
-	REQUIRE_THROWS_WITH(Bind(reader, warehouse, entry, "t"), missing);
+	REQUIRE_THROWS_WITH(Bind(reader, warehouse, entry, "t"), missing_option);
 	auto main = Bind(reader, warehouse, entry, "t$branch_main");
 	REQUIRE(Count(reader, main) == 1);
 	ExpectRows(Read(reader, main), {{Value(1), Value(10)}});
 	SQL(writer, "CREATE TABLE pm.race.missing_option (id INTEGER) WITH ('branch'='missing')");
-	REQUIRE_THROWS_WITH(Bind(reader, warehouse, entry, "missing_option"), missing);
+	REQUIRE_THROWS_WITH(Bind(reader, warehouse, entry, "missing_option"), missing_option);
 	SQL(writer, "CREATE TABLE pm.race.fallback (id INTEGER) WITH ('scan.fallback-branch'='main')");
 	REQUIRE_THROWS_WITH(Bind(reader, warehouse, entry, "fallback"),
 	                    Catch::Contains("does not support a non-empty scan.fallback-branch"));
@@ -882,21 +886,23 @@ TEST_CASE_METHOD(BindingFixture, "Paimon binding: mode", "[paimon][snapshot_bind
 TEST_CASE_METHOD(BindingFixture, "Paimon binding: unsupported", "[paimon][snapshot_binding]") {
 	const auto entry = GENERATE(Entry::PATH, Entry::THREE_PART, Entry::CATALOG);
 	CAPTURE(static_cast<int>(entry), warehouse);
-	SQL(writer, "CREATE TABLE pm.race.unsupported (id INTEGER PRIMARY KEY)");
+	SQL(writer, "CREATE TABLE pm.race.unsupported (id INTEGER PRIMARY KEY) WITH "
+	            "('data-file.external-paths.strategy'='specific-fs')");
 	auto bound = Bind(reader, warehouse, entry, "unsupported");
-	REQUIRE_THROWS_WITH(Count(reader, bound), Catch::Contains("do not support pk table bucket=-1"));
-	REQUIRE_THROWS_WITH(Read(reader, bound), Catch::Contains("do not support pk table bucket=-1"));
+	const auto unsupported = Catch::Contains("do not support specific-fs external path strategy");
+	REQUIRE_THROWS_WITH(Count(reader, bound), unsupported);
+	REQUIRE_THROWS_WITH(Read(reader, bound), unsupported);
 	PushEqual(reader, bound, 0, 1);
-	REQUIRE_THROWS_WITH(Count(reader, bound), Catch::Contains("do not support pk table bucket=-1"));
-	REQUIRE_THROWS_WITH(Read(reader, bound), Catch::Contains("do not support pk table bucket=-1"));
+	REQUIRE_THROWS_WITH(Count(reader, bound), unsupported);
+	REQUIRE_THROWS_WITH(Read(reader, bound), unsupported);
 	// Persistent selectors also exercise the attached path. Failure must
 	// occur in Bind, not merely when a later reader sees the saved error.
-	SQL(writer, "CREATE TABLE pm.race.unsupported_id (id INTEGER PRIMARY KEY) WITH ('scan.snapshot-id'='1')");
-	REQUIRE_THROWS_WITH(Bind(reader, warehouse, entry, "unsupported_id"),
-	                    Catch::Contains("do not support pk table bucket=-1"));
-	SQL(writer, "CREATE TABLE pm.race.unsupported_time (id INTEGER PRIMARY KEY) WITH ('scan.timestamp-millis'='1')");
-	REQUIRE_THROWS_WITH(Bind(reader, warehouse, entry, "unsupported_time"),
-	                    Catch::Contains("do not support pk table bucket=-1"));
+	SQL(writer, "CREATE TABLE pm.race.unsupported_id (id INTEGER PRIMARY KEY) WITH "
+	            "('data-file.external-paths.strategy'='specific-fs','scan.snapshot-id'='1')");
+	REQUIRE_THROWS_WITH(Bind(reader, warehouse, entry, "unsupported_id"), unsupported);
+	SQL(writer, "CREATE TABLE pm.race.unsupported_time (id INTEGER PRIMARY KEY) WITH "
+	            "('data-file.external-paths.strategy'='specific-fs','scan.timestamp-millis'='1')");
+	REQUIRE_THROWS_WITH(Bind(reader, warehouse, entry, "unsupported_time"), unsupported);
 	SQL(reader, "SELECT 42");
 }
 

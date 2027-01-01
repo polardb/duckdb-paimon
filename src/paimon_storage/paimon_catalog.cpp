@@ -57,6 +57,8 @@ namespace duckdb {
 
 static constexpr const char *S3_PATH_PREFIX = "s3://";
 static constexpr const char *OSS_PATH_PREFIX = "oss://";
+// Retained for read compatibility after paimon-cpp removed Options::MANIFEST_FORMAT.
+static constexpr const char *LEGACY_MANIFEST_FORMAT_OPTION = "manifest.format";
 
 static std::optional<string> TryGetPaimonOptionValue(const unordered_map<string, Value> &input_options,
                                                      const string &key) {
@@ -157,7 +159,7 @@ map<string, string> PaimonCatalog::GetPaimonOptions(ClientContext &context, cons
 
 	auto manifest_fmt = TryGetPaimonOptionValue(input_options, "manifest_format");
 	if (manifest_fmt.has_value()) {
-		paimon_options[paimon::Options::MANIFEST_FORMAT] =
+		paimon_options[LEGACY_MANIFEST_FORMAT_OPTION] =
 		    GetValidatedFormatOption(input_options, "manifest_format", "", supported_manifest_formats);
 	}
 

@@ -43,10 +43,10 @@ use a positive bucket count
 
 endloop
 
-statement error
+query I
 SELECT count(*) FROM pm.d."mode-1";
 ----
-do not support pk table bucket=-1 in scan process
+0
 
 query I
 SELECT count(*) FROM pm.d."mode-2";

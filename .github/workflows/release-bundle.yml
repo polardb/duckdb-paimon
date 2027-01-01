@@ -59,6 +59,13 @@ jobs:
           git -C duckdb fetch --force --tags
           git -C duckdb describe --tags --long
 
+      - name: Install build dependencies (macOS)
+        if: matrix.bundle_arch == 'osx-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install patchutils
+
       - name: Set up vcpkg (macOS)
         if: matrix.bundle_arch == 'osx-arm64'
         shell: bash
@@ -92,6 +99,7 @@ jobs:
                 kernel-headers \
                 libtool \
                 ninja-build \
+                patchutils \
                 perl-IPC-Cmd \
                 perl-core \
                 tar \

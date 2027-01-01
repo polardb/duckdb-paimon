@@ -1,0 +1,47 @@
+diff --git a/cmake_modules/arrow_backports.diff b/cmake_modules/arrow_backports.diff
+index b6ec28c4..56c11c81 100644
+--- a/cmake_modules/arrow_backports.diff
++++ b/cmake_modules/arrow_backports.diff
+@@ -207,3 +207,42 @@ diff --git a/cpp/src/parquet/decoder.cc b/cpp/src/parquet/decoder.cc
+    }
+ 
+    Status ReserveInitialChunkData(std::optional<int64_t> estimated_remaining_data_length) {
++
++# Adapted from upstream Apache Arrow:
++# Commit: 1f8f634468509731f10b981417813dd73f4ef992
++# PR: https://github.com/apache/arrow/pull/55749
++# Subject: GH-55710: [C++][R] Apply a Boost.Locale patch for CMake 4.5.0 compatibility
++diff --git a/cpp/cmake_modules/ThirdpartyToolchain.cmake b/cpp/cmake_modules/ThirdpartyToolchain.cmake
++--- a/cpp/cmake_modules/ThirdpartyToolchain.cmake
+++++ b/cpp/cmake_modules/ThirdpartyToolchain.cmake
++@@ -1080,10 +1080,30 @@
++ function(build_boost)
++   list(APPEND CMAKE_MESSAGE_INDENT "Boost: ")
++   message(STATUS "Building from source")
++
+++  # Boost.Locale 1.92.0 fails to configure with CMake >= 4.5.0 because
+++  # include/boost/locale.hpp is not under include/boost/locale.
+++  # https://github.com/boostorg/locale/pull/273
+++  set(_BOOST_LOCALE_PATCH_SCRIPT
+++      "${CMAKE_CURRENT_BINARY_DIR}/patch_boost_locale_source_group.cmake")
+++  file(
+++    WRITE "${_BOOST_LOCALE_PATCH_SCRIPT}"
+++    [==[
+++file(READ "libs/locale/CMakeLists.txt" _content)
+++string(REPLACE
+++  [=[list(FILTER sources_inc EXCLUDE REGEX "^src/")
+++source_group(TREE]=]
+++  [=[list(FILTER sources_inc EXCLUDE REGEX "^src/")
+++list(REMOVE_ITEM sources_inc "${CMAKE_CURRENT_SOURCE_DIR}/include/boost/locale.hpp")
+++source_group(TREE]=]
+++  _content "${_content}")
+++file(WRITE "libs/locale/CMakeLists.txt" "${_content}")
+++]==])
+++
++   fetchcontent_declare(boost
++                        ${FC_DECLARE_COMMON_OPTIONS} OVERRIDE_FIND_PACKAGE
+++                       PATCH_COMMAND "${CMAKE_COMMAND}" -P "${_BOOST_LOCALE_PATCH_SCRIPT}"
++                        URL ${BOOST_SOURCE_URL}
++                        URL_HASH "SHA256=${ARROW_BOOST_BUILD_SHA256_CHECKSUM}")
++
++   prepare_fetchcontent()

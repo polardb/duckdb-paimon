@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.17)
 # Set extension name here
 set(TARGET_NAME paimon)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(EXTENSION_NAME ${TARGET_NAME}_extension)
@@ -28,8 +28,8 @@ file(MAKE_DIRECTORY ${PAIMON_CPP_INCLUDE})
 
 set(PAIMON_CPP_PATCHES
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/paimon-cpp-install-arrow-headers.patch
-    ${CMAKE_CURRENT_SOURCE_DIR}/patches/paimon-cpp-s3-virtual-host-addressing.patch
-)
+    ${CMAKE_CURRENT_SOURCE_DIR}/patches/paimon-cpp-uriparser-no-reallocarray.patch
+    ${CMAKE_CURRENT_SOURCE_DIR}/patches/paimon-cpp-boost-locale-cmake-4.5.patch)
 
 # Build patch command: apply each patch idempotently. Each reverse-check/apply
 # pair is parenthesized so a patch that fails to apply stops the build instead
@@ -72,12 +72,11 @@ set(PAIMON_CPP_STATIC_DEPENDENCY_LIBS
     ${PAIMON_CPP_BUILD_DIR}/arrow_ep-install/lib/libarrow_bundled_dependencies${CMAKE_STATIC_LIBRARY_SUFFIX}
     ${PAIMON_CPP_BUILD_DIR}/arrow_ep-install/lib/libarrow_dataset${CMAKE_STATIC_LIBRARY_SUFFIX}
     ${PAIMON_CPP_BUILD_DIR}/arrow_ep-install/lib/libparquet${CMAKE_STATIC_LIBRARY_SUFFIX}
-    ${PAIMON_CPP_BUILD_DIR}/arrow_ep-prefix/src/arrow_ep-build/thrift_ep-install/lib/libthrift${CMAKE_STATIC_LIBRARY_SUFFIX}
     ${PAIMON_CPP_BUILD_DIR}/avro_ep-install/lib/libavrocpp_s${CMAKE_STATIC_LIBRARY_SUFFIX}
     ${PAIMON_CPP_BUILD_DIR}/fmt_ep-install/lib/libfmt${CMAKE_STATIC_LIBRARY_SUFFIX}
     ${PAIMON_CPP_BUILD_DIR}/glog_ep-install/lib/libglog${CMAKE_STATIC_LIBRARY_SUFFIX}
     ${PAIMON_CPP_BUILD_DIR}/lz4_ep-install/lib/liblz4${CMAKE_STATIC_LIBRARY_SUFFIX}
-    ${PAIMON_CPP_BUILD_DIR}/orc_ep-prefix/lib/liborc${CMAKE_STATIC_LIBRARY_SUFFIX}
+    ${PAIMON_CPP_BUILD_DIR}/orc_ep-install/lib/liborc${CMAKE_STATIC_LIBRARY_SUFFIX}
     ${PAIMON_CPP_BUILD_DIR}/protobuf_ep-install/lib/libprotobuf${CMAKE_STATIC_LIBRARY_SUFFIX}
     ${PAIMON_CPP_BUILD_DIR}/re2_ep-install/lib/libre2${CMAKE_STATIC_LIBRARY_SUFFIX}
     ${PAIMON_CPP_BUILD_DIR}/release/libroaring_bitmap${CMAKE_STATIC_LIBRARY_SUFFIX}
@@ -91,26 +90,26 @@ if(PAIMON_ENABLE_OSS)
   list(
     APPEND
     PAIMON_CPP_STATIC_DEPENDENCY_LIBS
-    ${PAIMON_CPP_BUILD_DIR}/oss_sdk_v2_ep-install/lib64/libalibabacloud-oss-cpp-sdk-v2${CMAKE_STATIC_LIBRARY_SUFFIX}
+    ${PAIMON_CPP_BUILD_DIR}/oss_sdk_v2_ep-install/lib/libalibabacloud-oss-cpp-sdk-v2${CMAKE_STATIC_LIBRARY_SUFFIX}
   )
 endif()
 if(PAIMON_ENABLE_S3)
   list(
     APPEND
     PAIMON_CPP_STATIC_DEPENDENCY_LIBS
-    ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib64/libaws-c-auth${CMAKE_STATIC_LIBRARY_SUFFIX}
-    ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib64/libaws-c-http${CMAKE_STATIC_LIBRARY_SUFFIX}
-    ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib64/libaws-c-io${CMAKE_STATIC_LIBRARY_SUFFIX}
-    ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib64/libaws-c-compression${CMAKE_STATIC_LIBRARY_SUFFIX}
-    ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib64/libaws-c-cal${CMAKE_STATIC_LIBRARY_SUFFIX}
-    ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib64/libaws-c-sdkutils${CMAKE_STATIC_LIBRARY_SUFFIX}
-    ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib64/libaws-c-common${CMAKE_STATIC_LIBRARY_SUFFIX}
+    ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib/libaws-c-auth${CMAKE_STATIC_LIBRARY_SUFFIX}
+    ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib/libaws-c-http${CMAKE_STATIC_LIBRARY_SUFFIX}
+    ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib/libaws-c-io${CMAKE_STATIC_LIBRARY_SUFFIX}
+    ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib/libaws-c-compression${CMAKE_STATIC_LIBRARY_SUFFIX}
+    ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib/libaws-c-cal${CMAKE_STATIC_LIBRARY_SUFFIX}
+    ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib/libaws-c-sdkutils${CMAKE_STATIC_LIBRARY_SUFFIX}
+    ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib/libaws-c-common${CMAKE_STATIC_LIBRARY_SUFFIX}
   )
   if(UNIX AND NOT APPLE)
     list(
       APPEND
       PAIMON_CPP_STATIC_DEPENDENCY_LIBS
-      ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib64/libs2n${CMAKE_STATIC_LIBRARY_SUFFIX}
+      ${PAIMON_CPP_BUILD_DIR}/aws-auth_ep-install/lib/libs2n${CMAKE_STATIC_LIBRARY_SUFFIX}
     )
   endif()
 endif()
@@ -124,6 +123,7 @@ ExternalProject_Add(
              -DCMAKE_INSTALL_PREFIX=${PAIMON_CPP_PREFIX}
              -DCMAKE_INSTALL_LIBDIR=lib64
              -DLIBUNWIND_LIBRARY=FALSE
+             -DCURL_OPENSSL_SOURCE=SYSTEM
              -DPAIMON_DEPENDENCY_SOURCE=BUNDLED
              -DPAIMON_BUILD_TESTS=OFF
              -DPAIMON_BUILD_SHARED=OFF

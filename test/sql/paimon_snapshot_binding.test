@@ -188,33 +188,32 @@ physical_plan	<REGEX>:.*Bound Snapshot: 1.*Read Schema: 0.*
 statement ok
 CREATE TABLE bound_pm.__test_binding.other_branch (id INTEGER) WITH ("branch"='audit');
 
-# The native filesystem catalog currently ignores branch schema identifiers.
-# Missing branches must still fail in the branch-aware scanner.
+# Missing branches must fail in the catalog/binder instead of silently reading main.
 statement error
 SELECT * FROM paimon_scan('./data/__test_binding.db/other_branch');
 ----
-not found latest schema
+Not exist
 
 statement error
 SELECT * FROM bound_pm.__test_binding.other_branch;
 ----
-not found latest schema
+Not exist
 
 # Missing branches must fail instead of silently reading main's four rows.
 statement error
 SELECT * FROM paimon_scan('./data', '__test_binding', 't$branch_audit');
 ----
-not found latest schema
+Not exist
 
 statement error
 SELECT * FROM paimon_scan('./data/__test_binding.db/t$branch_audit');
 ----
-not found latest schema
+Not exist
 
 statement error
 SELECT * FROM bound_pm.__test_binding."t$branch_audit";
 ----
-not found latest schema
+does not exist
 
 # Explicit main is supported through every SQL entrypoint.
 query II
@@ -310,25 +309,37 @@ requires a data-table schema
 
 # Metadata remains available even when the reader is unsupported.
 statement ok
-CREATE TABLE bound_pm.__test_binding.unsupported_pk (id INTEGER PRIMARY KEY);
+ATTACH '__TEST_DIR__/unsupported_binding' AS unsupported_pm (TYPE paimon);
+
+statement ok
+CREATE SCHEMA unsupported_pm.d;
+
+statement ok
+CREATE TABLE unsupported_pm.d.unsupported_pk (id INTEGER PRIMARY KEY) WITH ('data-file.external-paths.strategy'='specific-fs');
 
 query IIIIII
-DESCRIBE bound_pm.__test_binding.unsupported_pk;
+DESCRIBE unsupported_pm.d.unsupported_pk;
 ----
 id	INTEGER	YES	NULL	NULL	NULL
 
 statement ok
-CREATE VIEW unsupported_pk_view AS SELECT * FROM bound_pm.__test_binding.unsupported_pk;
+CREATE VIEW unsupported_pk_view AS SELECT * FROM unsupported_pm.d.unsupported_pk;
 
 statement error
 SELECT * FROM unsupported_pk_view;
 ----
-do not support pk table bucket=-1
+do not support specific-fs external path strategy
 
 statement error
-SELECT count(*) FROM bound_pm.__test_binding.unsupported_pk;
+SELECT count(*) FROM unsupported_pm.d.unsupported_pk;
 ----
-do not support pk table bucket=-1
+do not support specific-fs external path strategy
+
+statement ok
+DROP VIEW unsupported_pk_view;
+
+statement ok
+DETACH unsupported_pm;
 
 # Explicit modes cannot silently override conflicting effective selectors.
 statement ok
