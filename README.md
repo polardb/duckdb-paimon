@@ -318,6 +318,14 @@ make test
 make test_debug
 ```
 
+### Scan definition inspection
+
+On supported Linux loadable builds, consumers with the matching DuckDB C++
+ABI can inspect the two canonical `paimon_scan` definitions using the optional
+`paimon_visit_scan_definitions_v1` symbol. The [v1 contract](src/include/paimon_scan_definitions.hpp)
+specifies how to verify the loaded module, compare definitions, and retain the
+module while using copies. The visitor does not initialize a database or bind a scan.
+
 ## Contributors
 
 See the [contributing guide](CONTRIBUTING.md) for how to report issues and submit pull requests.
