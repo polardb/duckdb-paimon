@@ -83,6 +83,16 @@ TEST_CASE("Paimon metadata: schema and catalog contract guards", "[paimon][snaps
 	REQUIRE_FALSE(PaimonSnapshotResolver::Resolve({Snapshot(1, 1), Snapshot(1, 2)}, {}, {}, 0).ok());
 	REQUIRE_FALSE(PaimonSnapshotResolver::Resolve({Snapshot(0, 1)}, {}, {}, 0).ok());
 	REQUIRE_FALSE(PaimonSnapshotResolver::Resolve({Snapshot(1, 1, -1)}, {}, {}, 0).ok());
+
+	auto latest_empty = PaimonSnapshotResolver::ResolveLatest(std::nullopt, 0);
+	REQUIRE(latest_empty.ok());
+	REQUIRE_FALSE(latest_empty.value().has_value());
+	auto latest_ok = PaimonSnapshotResolver::ResolveLatest(Snapshot(2, 20, 2), 2);
+	REQUIRE(latest_ok.ok());
+	REQUIRE(latest_ok.value() == 2);
+	REQUIRE_FALSE(PaimonSnapshotResolver::ResolveLatest(Snapshot(2, 20, 2), 1).ok());
+	REQUIRE_FALSE(PaimonSnapshotResolver::ResolveLatest(Snapshot(0, 1, 0), 0).ok());
+	REQUIRE_FALSE(PaimonSnapshotResolver::ResolveLatest(Snapshot(1, 1, -1), 0).ok());
 }
 
 TEST_CASE("Paimon metadata: bounded typed listing retry", "[paimon][snapshot_metadata]") {

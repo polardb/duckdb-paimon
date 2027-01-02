@@ -95,6 +95,20 @@ struct PaimonSnapshotResolver {
 		return static_cast<int64_t>(seconds) * 1000 + fraction;
 	}
 
+	static paimon::Result<std::optional<int64_t>> ResolveLatest(const std::optional<paimon::SnapshotInfo> &snapshot,
+	                                                            int64_t read_schema_id) {
+		if (!snapshot) {
+			return std::optional<int64_t>();
+		}
+		if (snapshot->snapshot_id <= 0 || snapshot->schema_id < 0) {
+			return paimon::Status::Invalid("Invalid Paimon snapshot metadata ordering or schema ID");
+		}
+		if (snapshot->schema_id > read_schema_id) {
+			return paimon::Status::Invalid("Paimon snapshot schema is newer than the bound schema; retry the query");
+		}
+		return std::optional<int64_t>(snapshot->snapshot_id);
+	}
+
 	static paimon::Result<std::optional<int64_t>> Resolve(const std::vector<paimon::SnapshotInfo> &snapshots,
 	                                                      std::optional<int64_t> requested_id,
 	                                                      std::optional<int64_t> timestamp, int64_t read_schema_id) {
